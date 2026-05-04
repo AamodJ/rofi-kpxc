@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# kp-rofi.sh — KeePassXC + Rofi launcher
+#
+# Dependencies: keepassxc-cli, rofi, wtype, keyutils (keyctl)
+#
+# Security model:
+#   - Master password stored ONLY in the kernel keyring (RAM, never disk).
+#     The keyring key name is random, generated once and stored in
+#     $XDG_RUNTIME_DIR/kp-rofi.keyname (tmpfs — wiped on logout).
+#     The key itself expires after CACHE_TTL seconds.
+#   - Entry list (titles only, no secrets) cached in $XDG_RUNTIME_DIR (tmpfs).
+#   - Secrets are piped directly into keepassxc-cli; no temp files are created.
+#   - wtype is used to type credentials directly — nothing goes to the clipboard.
+#
+# Rofi keybinds (when selecting an entry):
+#   Enter        → type Username then Tab then Password
+#   Ctrl+T       → type TOTP (errors if entry has no TOTP)
+
+set -euo pipefail
+
+# ── Configuration ─────────────────────────────────────────────────────────────
+
+DB_PATH="${KEEPASS_DB:-$HOME/passwords.kdbx}"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+KEYNAME_FILE="$RUNTIME_DIR/kp-rofi.keyname"   # stores the random keyring key name
+ENTRY_CACHE="$RUNTIME_DIR/kp-rofi-entries.cache"
+CACHE_TTL=$((60 * 60 * 24))                   # 1 day in seconds
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+die() {
+    local msg="$*"
+    notify-send -u low "kp-rofi" "$msg" 2>/dev/null || true
+    echo "ERROR: $msg" >&2
+    exit 1
+}
+info() { 
+    notify-send "kp-rofi" "$*" 2>/dev/null || true; 
+}
+
+for cmd in keepassxc-cli rofi wtype keyctl; do
+    command -v "$cmd" &>/dev/null || die "Required tool not found: $cmd"
+done
+
+[[ -f "$DB_PATH" ]] || die "Database not found: $DB_PATH"
+
+# ── Random keyring key name ───────────────────────────────────────────────────
+#
+# The key name is a random token stored in tmpfs. Even if an attacker can list
+# kernel keyring keys by serial, they still need the name to search for it.
+# On first run a new name is generated; subsequent runs reuse it so the cached
+# password (if still alive) is found correctly.
+
+get_keyring_key() {
+    if [[ -f "$KEYNAME_FILE" ]]; then
+        cat "$KEYNAME_FILE"
+    else
+        # Generate a random 32-char hex token
+        local name
+        name="kp-rofi-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        # Write atomically, readable only by owner
+        local tmp
+        tmp=$(mktemp "$KEYNAME_FILE.XXXXXX")
+        chmod 600 "$tmp"
+        echo -n "$name" > "$tmp"
+        mv "$tmp" "$KEYNAME_FILE"
+        echo -n "$name"
+    fi
+}
+
+KEYRING_KEY="$(get_keyring_key)"
+
+# ── Master password cache (kernel keyring) ────────────────────────────────────
+
+get_cached_password_serial() {
+    keyctl search @s user "$KEYRING_KEY" 2>/dev/null
+}
+
+prompt_and_cache_password() {
+    local password
+    password=$(rofi -dmenu -password -p "KeePass master password" \
+                    -theme-str 'window {width: 420px;}' \
+                    < /dev/null) || die "Password prompt cancelled."
+    [[ -n "$password" ]] || die "No password entered."
+
+    local serial
+    serial=$(printf '%s' "$password" | keyctl padd user "$KEYRING_KEY" @s)
+    keyctl timeout "$serial" "$CACHE_TTL"
+
+    printf '%s' "$password"
+    password=$(head -c 32 /dev/urandom | base64); unset password
+}
+
+get_master_password() {
+    local serial
+    if serial=$(get_cached_password_serial 2>/dev/null); then
+        keyctl pipe "$serial"
+    else
+        prompt_and_cache_password
+    fi
+}
+
+# ── Entry list cache ───────────────────────────────────────────────────────────
+
+refresh_entry_cache() {
+    local master_pass
+    master_pass=$(get_master_password)
+
+    local entries
+    entries=$(printf '%s' "$master_pass" \
+        | keepassxc-cli ls --recursive --flatten -q "$DB_PATH" 2>/dev/null \
+        | grep -v '/$') \
+        || die "Failed to list entries. Wrong master password?"
+
+    local tmp
+    tmp=$(mktemp "${ENTRY_CACHE}.XXXXXX")
+    chmod 600 "$tmp"
+    printf '%s\n' "$entries" > "$tmp"
+    mv "$tmp" "$ENTRY_CACHE"
+
+    unset master_pass
+    printf '%s\n' "$entries"
+}
+
+get_entries() {
+    if [[ -f "$ENTRY_CACHE" && -s "$ENTRY_CACHE" ]]; then
+        cat "$ENTRY_CACHE"
+    else
+        refresh_entry_cache
+    fi
+}
+
+# ── Credential retrieval ───────────────────────────────────────────────────────
+
+get_attribute() {
+    local entry="$1" attr="$2"
+    local master_pass
+    master_pass=$(get_master_password)
+    local value
+    value=$(printf '%s' "$master_pass" \
+        | keepassxc-cli show -q -a "$attr" "$DB_PATH" "$entry" 2>/dev/null) \
+        || { unset master_pass; die "Failed to retrieve '$attr' for: $entry"; }
+    unset master_pass
+    printf '%s' "$value"
+}
+
+get_totp() {
+    local entry="$1"
+    local master_pass
+    master_pass=$(get_master_password)
+    local totp
+    totp=$(printf '%s' "$master_pass" \
+        | keepassxc-cli totp -q "$DB_PATH" "$entry" 2>/dev/null) \
+        || { unset master_pass; die "No TOTP configured for entry: $entry"; }
+    unset master_pass
+    [[ -n "$totp" ]] || die "No TOTP configured for entry: $entry"
+    printf '%s' "$totp"
+}
+
+# ── Typing via wtype ───────────────────────────────────────────────────────────
+
+# type_credentials: types Username <Tab> Password
+type_credentials() {
+    local entry="$1"
+
+    local username password
+    username=$(get_attribute "$entry" "Username")
+    password=$(get_attribute "$entry" "Password")
+
+    # Type: username  →  Tab  →  password
+    wtype "$username"
+    wtype -k Tab
+    wtype "$password"
+
+    unset username password
+    info "Typed credentials for '$entry'"
+}
+
+# type_totp: retrieves and types the current TOTP code
+type_totp() {
+    local entry="$1"
+
+    local totp
+    totp=$(get_totp "$entry")
+
+    wtype "$totp"
+
+    unset totp
+    info "Typed TOTP for '$entry'"
+}
+
+# ── Rofi entry selection ───────────────────────────────────────────────────────
+#
+# Rofi exit codes for custom keybinds:
+#   0  = Enter  (type credentials)
+#   10 = kb-custom-1 (Ctrl+T → type TOTP)
+
+select_entry() {
+    local entries
+    entries=$(get_entries) || exit 1
+
+    local rofi_out exit_code selected action
+
+    # We capture both the selection and rofi's exit code.
+    # rofi prints the selected line to stdout; exit code encodes which key.
+    set +e
+    rofi_out=$(printf '%s\n' "$entries" \
+        | rofi -dmenu -i \
+               -p "KeePass" \
+               -kb-custom-1 "ctrl+t" \
+               -theme-str 'window {width: 620px;}' \
+               -mesg "Enter: type user+pass  |  Ctrl+T: type TOTP")
+    exit_code=$?
+    set -e
+
+    # exit code 1 = cancelled, anything >= 10 = custom keybind
+    case "$exit_code" in
+        0)  action="credentials" ;;
+        10) action="totp"        ;;
+        *)  exit 0               ;;   # cancelled or escape
+    esac
+
+    selected="$rofi_out"
+    [[ -n "$selected" ]] || exit 0
+
+    case "$action" in
+        credentials) type_credentials "$selected" ;;
+        totp)        type_totp        "$selected" ;;
+    esac
+}
+
+# ── Subcommands ────────────────────────────────────────────────────────────────
+
+cmd_type()    { select_entry; }
+
+cmd_refresh() {
+    refresh_entry_cache > /dev/null
+    info "Entry cache refreshed."
+}
+
+cmd_lock() {
+    if serial=$(get_cached_password_serial 2>/dev/null); then
+        keyctl revoke "$serial"
+        info "Master password evicted from keyring."
+    else
+        info "No cached password found."
+    fi
+    rm -f "$ENTRY_CACHE"
+    # Remove the key name file so a fresh random name is generated next run
+    rm -f "$KEYNAME_FILE"
+    info "Caches cleared."
+}
+
+cmd_help() {
+    cat <<EOF
+Usage: $(basename "$0") [COMMAND]
+
+Commands:
+  type      (default) Open rofi, select entry, type credentials
+  refresh   Force-refresh the entry list cache
+  lock      Evict master password from keyring and wipe all caches
+  help      Show this help
+
+Rofi keybinds (while selecting an entry):
+  Enter     Type Username -> Tab -> Password into the focused window
+  Ctrl+T    Type the current TOTP code (errors if entry has no TOTP)
+
+Configuration (environment variables):
+  KEEPASS_DB   Path to the .kdbx database  (default: ~/passwords.kdbx)
+
+Security notes:
+  - The keyring key name is randomly generated and stored in
+    \$XDG_RUNTIME_DIR/kp-rofi.keyname (tmpfs, wiped on logout).
+  - The master password lives ONLY in the kernel keyring (RAM) and
+    expires automatically after 24 hours, or immediately on 'lock'.
+  - The entry cache contains entry titles only -- no passwords, no URLs.
+  - Credentials are typed directly via wtype -- nothing touches the clipboard.
+EOF
+}
+
+# ── Entry point ────────────────────────────────────────────────────────────────
+
+case "${1:-type}" in
+    type)    cmd_type    ;;
+    refresh) cmd_refresh ;;
+    lock)    cmd_lock    ;;
+    help|--help|-h) cmd_help ;;
+    *) die "Unknown command: '${1}'. Run '$(basename "$0") help' for usage." ;;
+esac
