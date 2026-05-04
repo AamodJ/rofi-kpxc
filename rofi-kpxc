@@ -1,33 +1,16 @@
 #!/usr/bin/env bash
-# kp-rofi.sh — KeePassXC + Rofi launcher
-#
-# Dependencies: keepassxc-cli, rofi, wtype, keyutils (keyctl)
-#
-# Security model:
-#   - Master password stored ONLY in the kernel keyring (RAM, never disk).
-#     The keyring key name is random, generated once and stored in
-#     $XDG_RUNTIME_DIR/kp-rofi.keyname (tmpfs — wiped on logout).
-#     The key itself expires after CACHE_TTL seconds.
-#   - Entry list (titles only, no secrets) cached in $XDG_RUNTIME_DIR (tmpfs).
-#   - Secrets are piped directly into keepassxc-cli; no temp files are created.
-#   - wtype is used to type credentials directly — nothing goes to the clipboard.
-#
-# Rofi keybinds (when selecting an entry):
-#   Enter        → type Username then Tab then Password
-#   Ctrl+T       → type TOTP (errors if entry has no TOTP)
-
 set -euo pipefail
 
 # ── Configuration ─────────────────────────────────────────────────────────────
+DB_PATH="$KPXC_DB"
+KEYFILE_PATH="$KPXC_KEYFILE"
 
-DB_PATH="${KEEPASS_DB:-$HOME/passwords.kdbx}"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-KEYNAME_FILE="$RUNTIME_DIR/kp-rofi.keyname"   # stores the random keyring key name
+KEYNAME_FILE="$RUNTIME_DIR/kp-rofi.keyname"
 ENTRY_CACHE="$RUNTIME_DIR/kp-rofi-entries.cache"
-CACHE_TTL=$((60 * 60 * 24))                   # 1 day in seconds
+CACHE_TTL=$((60 * 60 * 24))
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
-
 die() {
     local msg="$*"
     notify-send -u low "kp-rofi" "$msg" 2>/dev/null || true
@@ -45,12 +28,6 @@ done
 [[ -f "$DB_PATH" ]] || die "Database not found: $DB_PATH"
 
 # ── Random keyring key name ───────────────────────────────────────────────────
-#
-# The key name is a random token stored in tmpfs. Even if an attacker can list
-# kernel keyring keys by serial, they still need the name to search for it.
-# On first run a new name is generated; subsequent runs reuse it so the cached
-# password (if still alive) is found correctly.
-
 get_keyring_key() {
     if [[ -f "$KEYNAME_FILE" ]]; then
         cat "$KEYNAME_FILE"
@@ -79,7 +56,7 @@ get_cached_password_serial() {
 prompt_and_cache_password() {
     local password
     password=$(rofi -dmenu -password -p "KeePass master password" \
-                    -theme-str 'window {width: 420px;}' \
+                    -theme-str 'window {width: 30%; height: 55px;}' \
                     < /dev/null) || die "Password prompt cancelled."
     [[ -n "$password" ]] || die "No password entered."
 
@@ -108,7 +85,7 @@ refresh_entry_cache() {
 
     local entries
     entries=$(printf '%s' "$master_pass" \
-        | keepassxc-cli ls --recursive --flatten -q "$DB_PATH" 2>/dev/null \
+        | keepassxc-cli ls --recursive --flatten -q "$DB_PATH" -k "$KEYFILE_PATH" 2>/dev/null \
         | grep -v '/$') \
         || die "Failed to list entries. Wrong master password?"
 
@@ -138,7 +115,7 @@ get_attribute() {
     master_pass=$(get_master_password)
     local value
     value=$(printf '%s' "$master_pass" \
-        | keepassxc-cli show -q -a "$attr" "$DB_PATH" "$entry" 2>/dev/null) \
+        | keepassxc-cli show -q -a "$attr" "$DB_PATH" -k "$KEYFILE_PATH" "$entry" 2>/dev/null) \
         || { unset master_pass; die "Failed to retrieve '$attr' for: $entry"; }
     unset master_pass
     printf '%s' "$value"
@@ -150,7 +127,7 @@ get_totp() {
     master_pass=$(get_master_password)
     local totp
     totp=$(printf '%s' "$master_pass" \
-        | keepassxc-cli totp -q "$DB_PATH" "$entry" 2>/dev/null) \
+        | keepassxc-cli totp -q "$DB_PATH" -k "$KEYFILE_PATH" "$entry" 2>/dev/null) \
         || { unset master_pass; die "No TOTP configured for entry: $entry"; }
     unset master_pass
     [[ -n "$totp" ]] || die "No TOTP configured for entry: $entry"
@@ -159,24 +136,24 @@ get_totp() {
 
 # ── Typing via wtype ───────────────────────────────────────────────────────────
 
-# type_credentials: types Username <Tab> Password
 type_credentials() {
     local entry="$1"
 
     local username password
-    username=$(get_attribute "$entry" "Username")
     password=$(get_attribute "$entry" "Password")
+    if [ "$2" = "credentials" ]; then 
+        username=$(get_attribute "$entry" "Username")
+        wtype "$username"
+        wtype -k Tab
+    fi 
 
     # Type: username  →  Tab  →  password
-    wtype "$username"
-    wtype -k Tab
     wtype "$password"
 
     unset username password
-    info "Typed credentials for '$entry'"
+    info "Typed $2 for '$entry'"
 }
 
-# type_totp: retrieves and types the current TOTP code
 type_totp() {
     local entry="$1"
 
@@ -190,10 +167,6 @@ type_totp() {
 }
 
 # ── Rofi entry selection ───────────────────────────────────────────────────────
-#
-# Rofi exit codes for custom keybinds:
-#   0  = Enter  (type credentials)
-#   10 = kb-custom-1 (Ctrl+T → type TOTP)
 
 select_entry() {
     local entries
@@ -206,10 +179,15 @@ select_entry() {
     set +e
     rofi_out=$(printf '%s\n' "$entries" \
         | rofi -dmenu -i \
-               -p "KeePass" \
+               -p "KeePassXC DB" \
+               -kb-accept-alt "" \
+               -kb-mode-complete "" \
                -kb-custom-1 "ctrl+t" \
-               -theme-str 'window {width: 620px;}' \
-               -mesg "Enter: type user+pass  |  Ctrl+T: type TOTP")
+               -kb-custom-2 "Shift+Return" \
+               -kb-custom-3 "ctrl+r" \
+               -kb-custom-4 "ctrl+l" \
+               -theme-str 'window {width: 70%;}' \
+               -mesg "Enter: type user+pass  |  Shift+Enter: type pass  | Ctrl+T: type TOTP  | Ctrl+R: Refresh list  | Ctrl+L: Lock Database")
     exit_code=$?
     set -e
 
@@ -217,21 +195,28 @@ select_entry() {
     case "$exit_code" in
         0)  action="credentials" ;;
         10) action="totp"        ;;
-        *)  exit 0               ;;   # cancelled or escape
+        11) action="pass-word"   ;;
+        12) action="reload"      ;;
+        13) action="lock"        ;;
+        *)  exit 0               ;;
     esac
 
     selected="$rofi_out"
     [[ -n "$selected" ]] || exit 0
 
     case "$action" in
-        credentials) type_credentials "$selected" ;;
-        totp)        type_totp        "$selected" ;;
+        credentials|pass-word) type_credentials "$selected" "$action" ;;
+        totp)                  type_totp        "$selected" ;;
+        reload)                cmd_refresh && select_entry ;;
+        lock)                  cmd_lock ;;
     esac
 }
 
 # ── Subcommands ────────────────────────────────────────────────────────────────
 
-cmd_type()    { select_entry; }
+cmd_type() { 
+    select_entry; 
+}
 
 cmd_refresh() {
     refresh_entry_cache > /dev/null
@@ -279,7 +264,6 @@ EOF
 }
 
 # ── Entry point ────────────────────────────────────────────────────────────────
-
 case "${1:-type}" in
     type)    cmd_type    ;;
     refresh) cmd_refresh ;;
