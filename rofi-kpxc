@@ -127,7 +127,7 @@ get_totp() {
     master_pass=$(get_master_password)
     local totp
     totp=$(printf '%s' "$master_pass" \
-        | keepassxc-cli totp -q "$DB_PATH" -k "$KEYFILE_PATH" "$entry" 2>/dev/null) \
+        | keepassxc-cli show -t -q "$DB_PATH" -k "$KEYFILE_PATH" "$entry" 2>/dev/null) \
         || { unset master_pass; die "No TOTP configured for entry: $entry"; }
     unset master_pass
     [[ -n "$totp" ]] || die "No TOTP configured for entry: $entry"
