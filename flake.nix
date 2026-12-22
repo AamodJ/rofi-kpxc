@@ -50,10 +50,6 @@
         {
           options.programs.rofi-kpxc = {
             enable = lib.mkEnableOption "Whether to enable rofi-kpxc";
-            package = lib.mkOption {
-              type = lib.types.package;
-              default = self.packages.${pkgs.system}.default;
-            };
           };
 
           config = lib.mkIf cfg.enable {
