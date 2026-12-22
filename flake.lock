@@ -1,0 +1,44 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797460341,
+        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "rofi-kpxc-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797959177,
+        "narHash": "sha256-Y5ZJSDcOrQy7elZlVsL1fWQ6iWiMZy6Y6HNvifFDcKM=",
+        "owner": "AamodJ",
+        "repo": "rofi-kpxc",
+        "rev": "da38099f80eec56b2f7cf36921d1f5346c7ca27f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "AamodJ",
+        "repo": "rofi-kpxc",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "rofi-kpxc-src": "rofi-kpxc-src"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
