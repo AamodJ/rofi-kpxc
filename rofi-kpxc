@@ -181,6 +181,7 @@ select_entry() {
         | rofi -dmenu -i \
                -p "KeePassXC DB" \
                -kb-accept-alt "" \
+               -kb-transpose-chars "" \
                -kb-mode-complete "" \
                -kb-custom-1 "ctrl+t" \
                -kb-custom-2 "Shift+Return" \
